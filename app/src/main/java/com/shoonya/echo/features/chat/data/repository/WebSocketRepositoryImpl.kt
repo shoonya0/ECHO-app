@@ -64,6 +64,14 @@ class WebSocketRepositoryImpl(
     @Volatile
     private var stopped = false
 
+    // Serialises stopped/currentSocketId with the status write, so a welcome frame that was
+    // queued before a logout or a reconnect cannot revive the connection (#46).
+    private val stateLock = Any()
+
+    // The socket whose Opened event was last seen; 0 until then. Messages from any other
+    // socket are stale — the client may have queued them before it was replaced.
+    private var currentSocketId = NO_SOCKET_ID
+
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<ServerFrame>>()
 
     private val _events = MutableSharedFlow<DomainEvent>(replay = 0, extraBufferCapacity = 64)
@@ -87,10 +95,13 @@ class WebSocketRepositoryImpl(
                     is WebSocketEvent.Opened -> {
                         // The upgrade is done, but the server isn't ready until its welcome
                         // frame (#46), which handleRawMessage answers with CONNECTED.
-                        Timber.tag("WS").d("socket opened; waiting for the welcome frame")
+                        synchronized(stateLock) { currentSocketId = event.socketId }
+                        Timber.tag(
+                            "WS"
+                        ).d("socket %d opened; waiting for the welcome frame", event.socketId)
                     }
 
-                    is WebSocketEvent.Message -> handleRawMessage(event.raw)
+                    is WebSocketEvent.Message -> handleRawMessage(event.raw, event.socketId)
 
                     is WebSocketEvent.Disconnected -> {
                         _connectionStatus.value = WsConnectionStatus.DISCONNECTED
@@ -141,16 +152,28 @@ class WebSocketRepositoryImpl(
         // Several screens call connect(); the client keeps the one socket (#1), and an
         // open one must not be shown as connecting again.
         if (wsClient.isConnected()) return
-        stopped = false
-        _connectionStatus.value = WsConnectionStatus.CONNECTING
+        // A retry is already on its way. Opening a socket now would race the backoff the
+        // server asked for (429/1008) and burn a retry every time a screen opens (#46).
+        if (reconnectManager.hasPendingReconnect()) {
+            Timber.tag("WS").d("connect ignored: a reconnect is already scheduled")
+            return
+        }
+        synchronized(stateLock) {
+            stopped = false
+            currentSocketId = NO_SOCKET_ID
+            _connectionStatus.value = WsConnectionStatus.CONNECTING
+        }
         wsClient.connect()
     }
 
     override suspend fun disconnect() {
-        stopped = true
+        synchronized(stateLock) {
+            stopped = true
+            currentSocketId = NO_SOCKET_ID
+            _connectionStatus.value = WsConnectionStatus.DISCONNECTED
+        }
         reconnectManager.stop()
         wsClient.disconnect()
-        _connectionStatus.value = WsConnectionStatus.DISCONNECTED
         failPendingRequests()
     }
 
@@ -158,7 +181,10 @@ class WebSocketRepositoryImpl(
     // upgrade, so log out instead (server #76, auth-and-connection.md).
     private fun endSession(code: Int, reason: String) {
         Timber.tag("WS").w("session ended by server: %d %s", code, reason)
-        stopped = true
+        synchronized(stateLock) {
+            stopped = true
+            currentSocketId = NO_SOCKET_ID
+        }
         reconnectManager.stop()
         failPendingRequests()
         sessionEnder.endSession(sessionEndReason(code, reason))
@@ -228,19 +254,21 @@ class WebSocketRepositoryImpl(
         return wsClient.send(text)
     }
 
-    private fun handleRawMessage(raw: String) {
+    private fun handleRawMessage(raw: String, socketId: Long) {
         try {
             val element = json.parseToJsonElement(raw)
             if (element.isWelcomeFrame()) {
                 // The welcome is always the server's first frame (#168): only now is the
                 // connection ready, and only now does a reconnect count as a success (#46).
+                // It counts only from the current socket, still not stopped: a frame can sit
+                // in the client's buffer while the socket is replaced or the session ends.
                 // Nothing reads its clientId/instanceId yet (#30).
-                Timber.tag("WS").d("welcome frame received; connection ready")
-                // A welcome already queued when the user logged out must not revive the status.
-                if (!stopped) {
+                synchronized(stateLock) {
+                    if (stopped || socketId != currentSocketId) return
                     _connectionStatus.value = WsConnectionStatus.CONNECTED
-                    reconnectManager.reset()
                 }
+                Timber.tag("WS").d("welcome frame received; connection ready")
+                reconnectManager.reset()
                 return
             }
             val frame = json.decodeFromJsonElement(ServerFrame.serializer(), element)
@@ -268,6 +296,7 @@ class WebSocketRepositoryImpl(
     }
 
     private companion object {
+        const val NO_SOCKET_ID = 0L
         const val CLOSE_POLICY_VIOLATION = 1008
         const val CLOSE_UNAUTHORIZED = 4401
         const val CLOSE_FORBIDDEN = 4403

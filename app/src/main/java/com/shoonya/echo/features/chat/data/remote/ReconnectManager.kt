@@ -48,6 +48,10 @@ class ReconnectManager @Inject constructor(private val wsClient: EchoWebSocketCl
         }
     }
 
+    /** True while a reconnect is scheduled and has not fired. */
+    @Synchronized
+    fun hasPendingReconnect(): Boolean = pending?.isActive == true
+
     // Synchronized like the rest (#47): a welcome frame (reset) can race onDisconnected.
     @Synchronized
     fun reset() {

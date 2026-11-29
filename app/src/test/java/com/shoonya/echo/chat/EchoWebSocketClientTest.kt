@@ -121,8 +121,8 @@ class EchoWebSocketClientTest {
         assertFalse(client.isConnected())
         assertEquals(
             listOf(
-                WebSocketEvent.Opened,
-                WebSocketEvent.Message("""{"type":"response"}"""),
+                WebSocketEvent.Opened(1),
+                WebSocketEvent.Message("""{"type":"response"}""", 1),
                 WebSocketEvent.Disconnected(1001, "going away")
             ),
             events
