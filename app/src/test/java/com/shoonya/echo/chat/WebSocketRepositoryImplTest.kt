@@ -48,6 +48,14 @@ class WebSocketRepositoryImplTest {
 
     private suspend fun WebSocketRepositoryImpl.status() = connectionStatus.first()
 
+    // The server's first frame on every socket; the connection is only ready on it (#46).
+    private val welcome =
+        """{"type":"response","userId":"u1",
+           "data":{"clientId":"cl1","instanceId":"s1","status":"connected"},
+           "timestamp":"2026-11-20T10:00:00Z"}"""
+
+    private fun serverSendsWelcome() = factory.last.serverSends(welcome)
+
     // Longer than the largest backoff (16 s + 1 s jitter). advanceUntilIdle() would not
     // run the reconnect: it ignores work in backgroundScope.
     private fun TestScope.waitOutReconnectDelay() {
@@ -55,14 +63,19 @@ class WebSocketRepositoryImplTest {
         runCurrent()
     }
 
+    // #46: the upgrade alone is not ready — the server's welcome frame is.
     @Test
-    fun `connect reports connecting, then connected on open`() = runTest {
+    fun `connect reports connecting, then connected on the welcome frame`() = runTest {
         val repo = repository()
 
         repo.connect()
         assertEquals(WsConnectionStatus.CONNECTING, repo.status())
 
         factory.last.serverOpens()
+        runCurrent()
+        assertEquals(WsConnectionStatus.CONNECTING, repo.status())
+
+        serverSendsWelcome()
         runCurrent()
         assertEquals(WsConnectionStatus.CONNECTED, repo.status())
         assertEquals(true, repo.isConnected())
@@ -73,6 +86,7 @@ class WebSocketRepositoryImplTest {
         val repo = repository()
         repo.connect()
         factory.last.serverOpens()
+        serverSendsWelcome()
         runCurrent()
 
         repo.connect()
@@ -119,11 +133,7 @@ class WebSocketRepositoryImplTest {
             repo.connect()
             factory.last.serverOpens()
 
-            factory.last.serverSends(
-                """{"type":"response","userId":"u1",
-                   "data":{"clientId":"cl1","instanceId":"s1","status":"connected"},
-                   "timestamp":"2026-11-20T10:00:00Z"}"""
-            )
+            serverSendsWelcome()
             factory.last.serverSends(
                 """{"type":"typing","chatId":"c1","userId":"u2","data":{"userId":"u2","isTyping":true}}"""
             )
@@ -395,6 +405,71 @@ class WebSocketRepositoryImplTest {
         assertEquals(6, factory.sockets.size) // the first socket + 5 retries
     }
 
+    // #46: close 1008 means another connection of this account won the slot. A normal 1 s
+    // backoff would only race the old socket, so retry on the longer connection-limit delay.
+    @Test
+    fun `close 1008 backs off longer than a normal failure`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverOpens()
+        serverSendsWelcome()
+        runCurrent()
+
+        factory.last.serverCloses(1008, "another connection won")
+        runCurrent()
+        assertEquals(WsConnectionStatus.DISCONNECTED, repo.status())
+
+        advanceTimeBy(5_000) // a normal reconnect would already have fired by now
+        runCurrent()
+        assertEquals(1, factory.sockets.size)
+
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(2, factory.sockets.size)
+        assertEquals(0, sessionsEnded)
+    }
+
+    // #46: handshake 429 — the account already holds the server's five connections.
+    @Test
+    fun `handshake 429 backs off longer than a normal failure`() = runTest {
+        val repo = repository()
+        repo.connect()
+
+        factory.last.serverRejectsUpgrade(429, "Too many connections")
+        runCurrent()
+
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(1, factory.sockets.size)
+
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(2, factory.sockets.size)
+        assertEquals(0, sessionsEnded)
+    }
+
+    // The welcome frame proves the retry worked, so the retry counter resets (#46).
+    @Test
+    fun `a reconnect that reaches the welcome frame resets the retry budget`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverRejectsUpgrade(429, "Too many connections")
+        advanceTimeBy(60_000)
+        runCurrent()
+
+        factory.last.serverOpens()
+        serverSendsWelcome()
+        runCurrent()
+
+        // Five normal failures after the reset mean five retries, not four.
+        repeat(5) {
+            factory.last.fails()
+            waitOutReconnectDelay()
+        }
+
+        assertEquals(7, factory.sockets.size) // 1 + the 429 retry + 5 normal retries
+    }
+
     // #25: the reconnect manager reports giving up on its own flow.
     @Test
     fun `status becomes failed once the reconnect retries run out`() = runTest {
@@ -420,6 +495,7 @@ class WebSocketRepositoryImplTest {
 
         repo.connect()
         factory.last.serverOpens()
+        serverSendsWelcome()
         runCurrent()
 
         assertEquals(WsConnectionStatus.CONNECTED, repo.status())

@@ -84,19 +84,28 @@ class WebSocketRepositoryImpl(
         scope.launch {
             wsClient.events.collect { event ->
                 when (event) {
-                    is WebSocketEvent.Connected -> {
-                        _connectionStatus.value = WsConnectionStatus.CONNECTED
-                        reconnectManager.reset()
+                    is WebSocketEvent.Opened -> {
+                        // The upgrade is done, but the server isn't ready until its welcome
+                        // frame (#46), which handleRawMessage answers with CONNECTED.
+                        Timber.tag("WS").d("socket opened; waiting for the welcome frame")
                     }
 
                     is WebSocketEvent.Message -> handleRawMessage(event.raw)
 
                     is WebSocketEvent.Disconnected -> {
                         _connectionStatus.value = WsConnectionStatus.DISCONNECTED
-                        if (event.code in ReconnectManager.SESSION_ENDED_CODES) {
-                            endSession(event.code, event.reason)
-                        } else {
-                            scheduleReconnect()
+                        when {
+                            event.code in ReconnectManager.SESSION_ENDED_CODES ->
+                                endSession(event.code, event.reason)
+
+                            // 1008: another connection of this account won the slot; the
+                            // server may still count the old one (#46).
+                            event.code == CLOSE_POLICY_VIOLATION -> {
+                                Timber.tag("WS").w("close 1008: %s", event.reason)
+                                scheduleReconnect(longBackoff = true)
+                            }
+
+                            else -> scheduleReconnect()
                         }
                     }
 
@@ -104,6 +113,12 @@ class WebSocketRepositoryImpl(
                         Timber.tag("WS").e("WebSocket error: %s", event.message)
                         _connectionStatus.value = WsConnectionStatus.DISCONNECTED
                         scheduleReconnect()
+                    }
+
+                    is WebSocketEvent.ConnectionLimited -> {
+                        Timber.tag("WS").w("too many connections: %s", event.message)
+                        _connectionStatus.value = WsConnectionStatus.DISCONNECTED
+                        scheduleReconnect(longBackoff = true)
                     }
 
                     is WebSocketEvent.ReconnectFailed -> {
@@ -162,12 +177,12 @@ class WebSocketRepositoryImpl(
         else -> SessionEndReason.EXPIRED
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(longBackoff: Boolean = false) {
         if (stopped) {
             Timber.tag("WS").d("no reconnect: stopped by disconnect or session end")
             return
         }
-        reconnectManager.onDisconnected(scope)
+        reconnectManager.onDisconnected(scope, longBackoff)
     }
 
     private fun failPendingRequests() {
@@ -217,8 +232,12 @@ class WebSocketRepositoryImpl(
         try {
             val element = json.parseToJsonElement(raw)
             if (element.isWelcomeFrame()) {
-                // Nothing reads the welcome's clientId/instanceId yet (#30).
-                Timber.tag("WS").d("welcome frame received")
+                // The welcome is always the server's first frame (#168): only now is the
+                // connection ready, and only now does a reconnect count as a success (#46).
+                // Nothing reads its clientId/instanceId yet (#30).
+                Timber.tag("WS").d("welcome frame received; connection ready")
+                _connectionStatus.value = WsConnectionStatus.CONNECTED
+                reconnectManager.reset()
                 return
             }
             val frame = json.decodeFromJsonElement(ServerFrame.serializer(), element)
@@ -246,6 +265,7 @@ class WebSocketRepositoryImpl(
     }
 
     private companion object {
+        const val CLOSE_POLICY_VIOLATION = 1008
         const val CLOSE_UNAUTHORIZED = 4401
         const val CLOSE_FORBIDDEN = 4403
     }
