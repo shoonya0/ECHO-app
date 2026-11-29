@@ -68,8 +68,9 @@ class WebSocketRepositoryImpl(
     // queued before a logout or a reconnect cannot revive the connection (#46).
     private val stateLock = Any()
 
-    // The socket whose Opened event was last seen; 0 until then. Messages from any other
-    // socket are stale — the client may have queued them before it was replaced.
+    // The socket this repository considers current. connect() pins the id the client returns
+    // and a reconnect's Opened may only move it forward (ids are monotonic), so an Opened or
+    // welcome still queued for an earlier socket can never re-arm it. 0 until the first.
     private var currentSocketId = NO_SOCKET_ID
 
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<ServerFrame>>()
@@ -94,8 +95,14 @@ class WebSocketRepositoryImpl(
                 when (event) {
                     is WebSocketEvent.Opened -> {
                         // The upgrade is done, but the server isn't ready until its welcome
-                        // frame (#46), which handleRawMessage answers with CONNECTED.
-                        synchronized(stateLock) { currentSocketId = event.socketId }
+                        // frame (#46), which handleRawMessage answers with CONNECTED. A
+                        // scheduled reconnect opens its socket here; an id at or below the
+                        // current one is a queued leftover from an earlier socket.
+                        synchronized(stateLock) {
+                            if (!stopped && event.socketId > currentSocketId) {
+                                currentSocketId = event.socketId
+                            }
+                        }
                         Timber.tag(
                             "WS"
                         ).d("socket %d opened; waiting for the welcome frame", event.socketId)
@@ -152,24 +159,29 @@ class WebSocketRepositoryImpl(
         // Several screens call connect(); the client keeps the one socket (#1), and an
         // open one must not be shown as connecting again.
         if (wsClient.isConnected()) return
-        // A retry is already on its way. Opening a socket now would race the backoff the
-        // server asked for (429/1008) and burn a retry every time a screen opens (#46).
-        if (reconnectManager.hasPendingReconnect()) {
+        val newSession = synchronized(stateLock) { stopped }
+        // Within a live session a retry is already on its way: opening a socket now would
+        // race the backoff the server asked for (429/1008) and burn a retry every time a
+        // screen opens (#46). After a session ended, a retry left by it is obsolete.
+        if (!newSession && reconnectManager.hasPendingReconnect()) {
             Timber.tag("WS").d("connect ignored: a reconnect is already scheduled")
             return
         }
+        if (newSession) reconnectManager.stop()
         synchronized(stateLock) {
             stopped = false
-            currentSocketId = NO_SOCKET_ID
             _connectionStatus.value = WsConnectionStatus.CONNECTING
+            // Pin the id of the socket this client owns before any of its frames can be
+            // handled, so a queued frame from an earlier socket is recognised as stale.
+            wsClient.connect()?.let { currentSocketId = maxOf(currentSocketId, it) }
         }
-        wsClient.connect()
     }
 
     override suspend fun disconnect() {
+        // currentSocketId keeps its value: a welcome still queued for this socket must stay
+        // recognisable as stale rather than matching a reset id.
         synchronized(stateLock) {
             stopped = true
-            currentSocketId = NO_SOCKET_ID
             _connectionStatus.value = WsConnectionStatus.DISCONNECTED
         }
         reconnectManager.stop()
@@ -181,10 +193,7 @@ class WebSocketRepositoryImpl(
     // upgrade, so log out instead (server #76, auth-and-connection.md).
     private fun endSession(code: Int, reason: String) {
         Timber.tag("WS").w("session ended by server: %d %s", code, reason)
-        synchronized(stateLock) {
-            stopped = true
-            currentSocketId = NO_SOCKET_ID
-        }
+        synchronized(stateLock) { stopped = true }
         reconnectManager.stop()
         failPendingRequests()
         sessionEnder.endSession(sessionEndReason(code, reason))

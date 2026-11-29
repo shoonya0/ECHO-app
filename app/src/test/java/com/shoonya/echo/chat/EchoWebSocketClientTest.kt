@@ -169,11 +169,29 @@ class EchoWebSocketClientTest {
 
     @Test
     fun `connect while connecting keeps the one pending socket`() {
-        client.connect()
-
-        client.connect()
+        val first = client.connect()
+        val again = client.connect()
 
         assertEquals(1, factory.sockets.size)
+        assertEquals(first, again)
+    }
+
+    // #46: the repository pins the id of the socket the client owns, so connect() has to
+    // report it — the pending one on a repeat call, a fresh one after a disconnect.
+    @Test
+    fun `connect returns the id of the socket it owns`() {
+        val first = client.connect()
+        assertEquals(1L, first)
+
+        client.disconnect()
+        assertEquals(2L, client.connect())
+    }
+
+    @Test
+    fun `connect without a token reports no socket`() {
+        token = null
+
+        assertEquals(null, client.connect())
     }
 
     @Test

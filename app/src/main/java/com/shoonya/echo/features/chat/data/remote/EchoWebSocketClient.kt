@@ -61,20 +61,25 @@ class EchoWebSocketClient(
     // The one socket this client owns, from connect() until it closes, fails or is
     // disconnected. Callbacks from any other socket are stale and ignored (#1).
     private var webSocket: WebSocket? = null
+    private var webSocketId = NO_SOCKET_ID
     private var isOpen = false
-    private var lastSocketId = 0L
+    private var lastSocketId = NO_SOCKET_ID
 
     private val _events = MutableSharedFlow<WebSocketEvent>(replay = 0, extraBufferCapacity = 64)
     val events: SharedFlow<WebSocketEvent> = _events.asSharedFlow()
 
-    /** Opens the socket. A no-op while one is already connecting or open. */
-    fun connect() {
+    /**
+     * Opens the socket, or returns the one already connecting or open. Returns the id of the
+     * socket this client owns, so the repository can tell its frames from ones still queued
+     * for an earlier socket (#46); null when there is no token and nothing was opened.
+     */
+    fun connect(): Long? {
         synchronized(lock) {
             if (webSocket != null) {
                 Timber.tag(
                     "WS"
                 ).d("connect ignored: a socket is already %s", if (isOpen) "open" else "connecting")
-                return
+                return webSocketId
             }
             val token = accessToken()
             if (token == null) {
@@ -82,7 +87,7 @@ class EchoWebSocketClient(
                 // Error, which the repository answers with a reconnect (#26).
                 Timber.tag("WS").w("No auth token — cannot connect, not retrying")
                 _events.tryEmit(WebSocketEvent.ReconnectFailed)
-                return
+                return null
             }
 
             val request = Request.Builder()
@@ -91,7 +96,10 @@ class EchoWebSocketClient(
                 .build()
 
             // Assigned under the lock, so a callback that races this call waits for it.
-            webSocket = webSocketFactory.newWebSocket(request, Listener(++lastSocketId))
+            val socketId = ++lastSocketId
+            webSocket = webSocketFactory.newWebSocket(request, Listener(socketId))
+            webSocketId = socketId
+            return socketId
         }
     }
 
@@ -105,6 +113,7 @@ class EchoWebSocketClient(
         val ws = synchronized(lock) {
             val current = webSocket
             webSocket = null
+            webSocketId = NO_SOCKET_ID
             isOpen = false
             current
         }
@@ -187,12 +196,14 @@ class EchoWebSocketClient(
         private fun release(ws: WebSocket): Boolean {
             if (ws !== webSocket) return false
             webSocket = null
+            webSocketId = NO_SOCKET_ID
             isOpen = false
             return true
         }
     }
 
     private companion object {
+        const val NO_SOCKET_ID = 0L
         const val NORMAL_CLOSURE = 1000
         const val MAX_ERROR_BODY_BYTES = 4_096L
 
