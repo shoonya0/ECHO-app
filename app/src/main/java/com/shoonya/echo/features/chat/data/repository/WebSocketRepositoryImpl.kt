@@ -236,8 +236,11 @@ class WebSocketRepositoryImpl(
                 // connection ready, and only now does a reconnect count as a success (#46).
                 // Nothing reads its clientId/instanceId yet (#30).
                 Timber.tag("WS").d("welcome frame received; connection ready")
-                _connectionStatus.value = WsConnectionStatus.CONNECTED
-                reconnectManager.reset()
+                // A welcome already queued when the user logged out must not revive the status.
+                if (!stopped) {
+                    _connectionStatus.value = WsConnectionStatus.CONNECTED
+                    reconnectManager.reset()
+                }
                 return
             }
             val frame = json.decodeFromJsonElement(ServerFrame.serializer(), element)
