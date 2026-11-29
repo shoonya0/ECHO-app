@@ -27,6 +27,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import timber.log.Timber
@@ -67,6 +69,10 @@ class WebSocketRepositoryImpl(
     // Serialises stopped/currentSocketId with the status write, so a welcome frame that was
     // queued before a logout or a reconnect cannot revive the connection (#46).
     private val stateLock = Any()
+
+    // Serialises connect(), disconnect() and a server-ended session end. The state lock alone
+    // leaves a window where a login opens a socket that a concurrent disconnect then closes.
+    private val lifecycle = Mutex()
 
     // The socket this repository considers current. connect() pins the id the client returns
     // and a reconnect's Opened may only move it forward (ids are monotonic), so an Opened or
@@ -156,47 +162,54 @@ class WebSocketRepositoryImpl(
     }
 
     override suspend fun connect() {
-        // Several screens call connect(); the client keeps the one socket (#1), and an
-        // open one must not be shown as connecting again.
-        if (wsClient.isConnected()) return
-        val newSession = synchronized(stateLock) { stopped }
-        // Within a live session a retry is already on its way: opening a socket now would
-        // race the backoff the server asked for (429/1008) and burn a retry every time a
-        // screen opens (#46). After a session ended, a retry left by it is obsolete.
-        if (!newSession && reconnectManager.hasPendingReconnect()) {
-            Timber.tag("WS").d("connect ignored: a reconnect is already scheduled")
-            return
-        }
-        if (newSession) reconnectManager.stop()
-        synchronized(stateLock) {
-            stopped = false
-            _connectionStatus.value = WsConnectionStatus.CONNECTING
-            // Pin the id of the socket this client owns before any of its frames can be
-            // handled, so a queued frame from an earlier socket is recognised as stale.
-            wsClient.connect()?.let { currentSocketId = maxOf(currentSocketId, it) }
+        lifecycle.withLock {
+            // Several screens call connect(); the client keeps the one socket (#1), and an
+            // open one must not be shown as connecting again.
+            if (wsClient.isConnected()) return@withLock
+            val newSession = synchronized(stateLock) { stopped }
+            // Within a live session a retry is already on its way: opening a socket now would
+            // race the backoff the server asked for (429/1008) and burn a retry every time a
+            // screen opens (#46). After a session ended, a retry left by it is obsolete.
+            if (!newSession && reconnectManager.hasPendingReconnect()) {
+                Timber.tag("WS").d("connect ignored: a reconnect is already scheduled")
+                return@withLock
+            }
+            if (newSession) reconnectManager.stop()
+            synchronized(stateLock) {
+                stopped = false
+                _connectionStatus.value = WsConnectionStatus.CONNECTING
+                // Pin the id of the socket this client owns before any of its frames can be
+                // handled, so a queued frame from an earlier socket is recognised as stale.
+                wsClient.connect()?.let { currentSocketId = maxOf(currentSocketId, it) }
+            }
         }
     }
 
     override suspend fun disconnect() {
-        // currentSocketId keeps its value: a welcome still queued for this socket must stay
-        // recognisable as stale rather than matching a reset id.
-        synchronized(stateLock) {
-            stopped = true
-            _connectionStatus.value = WsConnectionStatus.DISCONNECTED
+        lifecycle.withLock {
+            // currentSocketId keeps its value: a welcome still queued for this socket must stay
+            // recognisable as stale rather than matching a reset id.
+            synchronized(stateLock) {
+                stopped = true
+                _connectionStatus.value = WsConnectionStatus.DISCONNECTED
+            }
+            reconnectManager.stop()
+            wsClient.disconnect()
+            failPendingRequests()
         }
-        reconnectManager.stop()
-        wsClient.disconnect()
-        failPendingRequests()
     }
 
     // The server closed with 4401/4403: reconnecting would only get 401/403 at the
     // upgrade, so log out instead (server #76, auth-and-connection.md).
-    private fun endSession(code: Int, reason: String) {
-        Timber.tag("WS").w("session ended by server: %d %s", code, reason)
-        synchronized(stateLock) { stopped = true }
-        reconnectManager.stop()
-        failPendingRequests()
-        sessionEnder.endSession(sessionEndReason(code, reason))
+    // Suspend: it shares the connect/disconnect lock, so a login can't interleave with it.
+    private suspend fun endSession(code: Int, reason: String) {
+        lifecycle.withLock {
+            Timber.tag("WS").w("session ended by server: %d %s", code, reason)
+            synchronized(stateLock) { stopped = true }
+            reconnectManager.stop()
+            failPendingRequests()
+            sessionEnder.endSession(sessionEndReason(code, reason))
+        }
     }
 
     // The close reason is the REST code (server #76), so Login can say why, and a deleted
