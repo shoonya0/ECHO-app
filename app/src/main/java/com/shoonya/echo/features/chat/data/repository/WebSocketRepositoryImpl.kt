@@ -225,12 +225,16 @@ class WebSocketRepositoryImpl(
         else -> SessionEndReason.EXPIRED
     }
 
-    private fun scheduleReconnect(longBackoff: Boolean = false) {
-        if (stopped) {
-            Timber.tag("WS").d("no reconnect: stopped by disconnect or session end")
-            return
+    // Shares the lifecycle lock: a stale event read at the same moment as a logout either
+    // schedules before it (and its stop() cancels the retry) or sees stopped and gives up.
+    private suspend fun scheduleReconnect(longBackoff: Boolean = false) {
+        lifecycle.withLock {
+            if (stopped) {
+                Timber.tag("WS").d("no reconnect: stopped by disconnect or session end")
+                return@withLock
+            }
+            reconnectManager.onDisconnected(scope, longBackoff)
         }
-        reconnectManager.onDisconnected(scope, longBackoff)
     }
 
     private fun failPendingRequests() {
