@@ -48,6 +48,14 @@ class WebSocketRepositoryImplTest {
 
     private suspend fun WebSocketRepositoryImpl.status() = connectionStatus.first()
 
+    // The server's first frame on every socket; the connection is only ready on it (#46).
+    private val welcome =
+        """{"type":"response","userId":"u1",
+           "data":{"clientId":"cl1","instanceId":"s1","status":"connected"},
+           "timestamp":"2026-11-20T10:00:00Z"}"""
+
+    private fun serverSendsWelcome() = factory.last.serverSends(welcome)
+
     // Longer than the largest backoff (16 s + 1 s jitter). advanceUntilIdle() would not
     // run the reconnect: it ignores work in backgroundScope.
     private fun TestScope.waitOutReconnectDelay() {
@@ -55,8 +63,9 @@ class WebSocketRepositoryImplTest {
         runCurrent()
     }
 
+    // #46: the upgrade alone is not ready — the server's welcome frame is.
     @Test
-    fun `connect reports connecting, then connected on open`() = runTest {
+    fun `connect reports connecting, then connected on the welcome frame`() = runTest {
         val repo = repository()
 
         repo.connect()
@@ -64,8 +73,28 @@ class WebSocketRepositoryImplTest {
 
         factory.last.serverOpens()
         runCurrent()
+        assertEquals(WsConnectionStatus.CONNECTING, repo.status())
+
+        serverSendsWelcome()
+        runCurrent()
         assertEquals(WsConnectionStatus.CONNECTED, repo.status())
         assertEquals(true, repo.isConnected())
+    }
+
+    // A second connect() while the first handshake is in flight must keep the socket (and
+    // its id) current, or its welcome would be rejected and the status stuck on CONNECTING.
+    @Test
+    fun `connect while the socket is connecting keeps it ready`() = runTest {
+        val repo = repository()
+        repo.connect() // socket 1, still connecting
+        repo.connect() // the client keeps socket 1; its id must stay current
+
+        factory.last.serverOpens()
+        serverSendsWelcome()
+        runCurrent()
+
+        assertEquals(1, factory.sockets.size)
+        assertEquals(WsConnectionStatus.CONNECTED, repo.status())
     }
 
     @Test
@@ -73,6 +102,7 @@ class WebSocketRepositoryImplTest {
         val repo = repository()
         repo.connect()
         factory.last.serverOpens()
+        serverSendsWelcome()
         runCurrent()
 
         repo.connect()
@@ -119,11 +149,7 @@ class WebSocketRepositoryImplTest {
             repo.connect()
             factory.last.serverOpens()
 
-            factory.last.serverSends(
-                """{"type":"response","userId":"u1",
-                   "data":{"clientId":"cl1","instanceId":"s1","status":"connected"},
-                   "timestamp":"2026-11-20T10:00:00Z"}"""
-            )
+            serverSendsWelcome()
             factory.last.serverSends(
                 """{"type":"typing","chatId":"c1","userId":"u2","data":{"userId":"u2","isTyping":true}}"""
             )
@@ -395,6 +421,142 @@ class WebSocketRepositoryImplTest {
         assertEquals(6, factory.sockets.size) // the first socket + 5 retries
     }
 
+    // #46: close 1008 means another connection of this account won the slot. A normal 1 s
+    // backoff would only race the old socket, so retry on the longer connection-limit delay.
+    @Test
+    fun `close 1008 backs off longer than a normal failure`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverOpens()
+        serverSendsWelcome()
+        runCurrent()
+
+        factory.last.serverCloses(1008, "another connection won")
+        runCurrent()
+        assertEquals(WsConnectionStatus.DISCONNECTED, repo.status())
+
+        advanceTimeBy(5_000) // a normal reconnect would already have fired by now
+        runCurrent()
+        assertEquals(1, factory.sockets.size)
+
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(2, factory.sockets.size)
+        assertEquals(0, sessionsEnded)
+    }
+
+    // #46: handshake 429 — the account already holds the server's five connections.
+    @Test
+    fun `handshake 429 backs off longer than a normal failure`() = runTest {
+        val repo = repository()
+        repo.connect()
+
+        factory.last.serverRejectsUpgrade(429, "Too many connections")
+        runCurrent()
+
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(1, factory.sockets.size)
+
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(2, factory.sockets.size)
+        assertEquals(0, sessionsEnded)
+    }
+
+    // The welcome frame proves the retry worked, so the retry counter resets (#46).
+    @Test
+    fun `a reconnect that reaches the welcome frame resets the retry budget`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverRejectsUpgrade(429, "Too many connections")
+        advanceTimeBy(60_000)
+        runCurrent()
+
+        factory.last.serverOpens()
+        serverSendsWelcome()
+        runCurrent()
+
+        // Five normal failures after the reset mean five retries, not four.
+        repeat(5) {
+            factory.last.fails()
+            waitOutReconnectDelay()
+        }
+
+        assertEquals(7, factory.sockets.size) // 1 + the 429 retry + 5 normal retries
+    }
+
+    // #46: a welcome queued for a socket that has since been replaced must not report the
+    // new one as ready. Opened(1) is still queued too, so it must not re-arm socket 1 either.
+    @Test
+    fun `a welcome from a replaced socket does not report connected`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.sockets[0].serverOpens() // Opened(1) queued, not processed
+        factory.sockets[0].serverSends(welcome) // welcome(1) queued behind it
+
+        repo.disconnect() // app-initiated, so no Disconnected event is queued
+        repo.connect() // socket 2 opens before the queue is drained
+
+        runCurrent()
+        assertEquals(2, factory.sockets.size)
+        assertEquals(WsConnectionStatus.CONNECTING, repo.status())
+
+        factory.last.serverOpens()
+        serverSendsWelcome()
+        runCurrent()
+        assertEquals(WsConnectionStatus.CONNECTED, repo.status())
+    }
+
+    // #46: connect() during a backoff must not race it — that would burn a retry each time
+    // a chat screen opens and could reach FAILED long before the five slow attempts did.
+    @Test
+    fun `connect during a connection-limit backoff opens no socket`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverRejectsUpgrade(429, "Too many connections")
+        runCurrent()
+
+        repo.connect() // e.g. opening a chat screen while the server asked us to wait
+        runCurrent()
+        assertEquals(1, factory.sockets.size)
+
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(2, factory.sockets.size)
+    }
+
+    @Test
+    fun `connect during a scheduled reconnect waits for it`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.fails()
+        runCurrent()
+
+        repo.connect()
+        runCurrent()
+        assertEquals(1, factory.sockets.size)
+
+        waitOutReconnectDelay()
+        assertEquals(2, factory.sockets.size)
+    }
+
+    // The welcome can be buffered when the user logs out before the collector runs; it must
+    // not report a connection that was closed on purpose.
+    @Test
+    fun `a welcome frame queued before disconnect does not report connected`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverOpens()
+        factory.last.serverSends(welcome) // queued: the repository's collector has not run
+        repo.disconnect()
+
+        runCurrent()
+
+        assertEquals(WsConnectionStatus.DISCONNECTED, repo.status())
+        assertEquals(false, repo.isConnected())
+    }
+
     // #25: the reconnect manager reports giving up on its own flow.
     @Test
     fun `status becomes failed once the reconnect retries run out`() = runTest {
@@ -420,6 +582,7 @@ class WebSocketRepositoryImplTest {
 
         repo.connect()
         factory.last.serverOpens()
+        serverSendsWelcome()
         runCurrent()
 
         assertEquals(WsConnectionStatus.CONNECTED, repo.status())
