@@ -72,6 +72,10 @@ class ChatDetailViewModel @Inject constructor(
     private var typingRefreshJob: Job? = null
     private var typingIdleJob: Job? = null
 
+    // The other user refreshes `typing true` every TYPING_REFRESH_MS; no event for
+    // TYPING_TIMEOUT_MS means they stopped or the `false` was lost (#50).
+    private val typingTimeouts = mutableMapOf<String, Job>()
+
     // Tracks in-flight optimistic sends: requestId -> message content.
     // Used to reconcile a server broadcast of our own sent message (which may
     // arrive before or even without an ack) with the local optimistic bubble.
@@ -182,6 +186,22 @@ class ChatDetailViewModel @Inject constructor(
 
     private fun sendTyping(isTyping: Boolean) {
         viewModelScope.launch { setTypingUseCase(resolvedChatId, isTyping) }
+    }
+
+    /** Shows [userId] typing, and clears it if no refreshed event arrives (#50). */
+    private fun showTyping(userId: String) {
+        _state.update { it.copy(typingUserIds = it.typingUserIds + userId) }
+        typingTimeouts.remove(userId)?.cancel()
+        typingTimeouts[userId] = viewModelScope.launch {
+            delay(TYPING_TIMEOUT_MS)
+            typingTimeouts.remove(userId)
+            _state.update { it.copy(typingUserIds = it.typingUserIds - userId) }
+        }
+    }
+
+    private fun clearTyping(userId: String) {
+        typingTimeouts.remove(userId)?.cancel()
+        _state.update { it.copy(typingUserIds = it.typingUserIds - userId) }
     }
 
     fun sendMessage() {
@@ -499,15 +519,7 @@ class ChatDetailViewModel @Inject constructor(
                 is DomainEvent.TypingUpdate -> {
                     // The server echoes `typing` to the sender too (#31): skip our own.
                     if (event.chatId == resolvedChatId && event.userId != currentUserId) {
-                        if (event.isTyping) {
-                            _state.update {
-                                it.copy(typingUserIds = it.typingUserIds + event.userId)
-                            }
-                        } else {
-                            _state.update {
-                                it.copy(typingUserIds = it.typingUserIds - event.userId)
-                            }
-                        }
+                        if (event.isTyping) showTyping(event.userId) else clearTyping(event.userId)
                     }
                 }
 
@@ -665,6 +677,10 @@ private const val TYPING_REFRESH_MS = 3_000L
 
 // No keystroke for this long ends typing with `set_typing false`.
 private const val TYPING_IDLE_MS = 3_000L
+
+// The sender refreshes its `true` every TYPING_REFRESH_MS, so this much silence means it
+// stopped (or its `false` was lost) and the indicator must go (#50).
+private const val TYPING_TIMEOUT_MS = 5_000L
 
 // Errors after which a later mark_read can work; others (blocked, not a member) won't change.
 private val RETRYABLE_READ_ERRORS = setOf("RATE_LIMITED", "READ_FAILED")

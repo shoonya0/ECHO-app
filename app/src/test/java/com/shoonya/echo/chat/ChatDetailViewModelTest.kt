@@ -376,7 +376,7 @@ class ChatDetailViewModelTest {
         fakeWsRepo.emitDomainEvent(
             DomainEvent.TypingUpdate(TestData.CHAT_ID_DIRECT, TestData.ALICE_ID, isTyping = true)
         )
-        advanceUntilIdle()
+        runCurrent()
 
         assertTrue(TestData.ALICE_ID in viewModel.state.value.typingUserIds)
     }
@@ -484,6 +484,96 @@ class ChatDetailViewModelTest {
         advanceUntilIdle()
 
         assertEquals(listOf(true, false), sentTyping())
+    }
+
+    @Test
+    fun `typing indicator clears a few seconds after the last event`() = runTest {
+        // #50: a lost `typing false` must not leave the indicator up forever.
+        openChatForTyping()
+
+        fakeWsRepo.emitDomainEvent(
+            DomainEvent.TypingUpdate(TestData.CHAT_ID_DIRECT, TestData.ALICE_ID, isTyping = true)
+        )
+        runCurrent()
+        assertTrue(TestData.ALICE_ID in viewModel.state.value.typingUserIds)
+
+        advanceTimeBy(4_999)
+        assertTrue(TestData.ALICE_ID in viewModel.state.value.typingUserIds)
+
+        advanceTimeBy(1)
+        runCurrent()
+        assertFalse(TestData.ALICE_ID in viewModel.state.value.typingUserIds)
+    }
+
+    @Test
+    fun `a refreshed typing event keeps the indicator up past the timeout`() = runTest {
+        openChatForTyping()
+
+        fakeWsRepo.emitDomainEvent(
+            DomainEvent.TypingUpdate(TestData.CHAT_ID_DIRECT, TestData.ALICE_ID, isTyping = true)
+        )
+        runCurrent()
+        advanceTimeBy(3_000)
+        fakeWsRepo.emitDomainEvent(
+            DomainEvent.TypingUpdate(TestData.CHAT_ID_DIRECT, TestData.ALICE_ID, isTyping = true)
+        )
+        runCurrent()
+
+        // 5.5 s after the first event: its timeout would have fired, the refresh holds it.
+        advanceTimeBy(2_500)
+        runCurrent()
+        assertTrue(TestData.ALICE_ID in viewModel.state.value.typingUserIds)
+
+        // 5 s after the refresh it still clears.
+        advanceTimeBy(2_500)
+        runCurrent()
+        assertFalse(TestData.ALICE_ID in viewModel.state.value.typingUserIds)
+    }
+
+    @Test
+    fun `typing false clears the indicator at once`() = runTest {
+        openChatForTyping()
+
+        fakeWsRepo.emitDomainEvent(
+            DomainEvent.TypingUpdate(TestData.CHAT_ID_DIRECT, TestData.ALICE_ID, isTyping = true)
+        )
+        runCurrent()
+        advanceTimeBy(1_000)
+        fakeWsRepo.emitDomainEvent(
+            DomainEvent.TypingUpdate(TestData.CHAT_ID_DIRECT, TestData.ALICE_ID, isTyping = false)
+        )
+        runCurrent()
+        assertFalse(TestData.ALICE_ID in viewModel.state.value.typingUserIds)
+
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertFalse(TestData.ALICE_ID in viewModel.state.value.typingUserIds)
+    }
+
+    @Test
+    fun `each typer has their own timeout`() = runTest {
+        openChatForTyping()
+
+        fakeWsRepo.emitDomainEvent(
+            DomainEvent.TypingUpdate(TestData.CHAT_ID_DIRECT, TestData.ALICE_ID, isTyping = true)
+        )
+        runCurrent()
+        advanceTimeBy(2_000)
+        fakeWsRepo.emitDomainEvent(
+            DomainEvent.TypingUpdate(TestData.CHAT_ID_DIRECT, TestData.BOB_ID, isTyping = true)
+        )
+        runCurrent()
+
+        // 5.5 s in: Alice's timeout fired, Bob's has not.
+        advanceTimeBy(3_500)
+        runCurrent()
+        val typing = viewModel.state.value.typingUserIds
+        assertFalse(TestData.ALICE_ID in typing)
+        assertTrue(TestData.BOB_ID in typing)
+
+        advanceTimeBy(1_500)
+        runCurrent()
+        assertFalse(TestData.BOB_ID in viewModel.state.value.typingUserIds)
     }
 
     @Test
