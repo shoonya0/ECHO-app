@@ -85,11 +85,27 @@ class EchoWebSocketClientTest {
         val events = collect(this)
         client.connect()
 
-        // 503 AUTH_UNAVAILABLE and 429 must not log out: they reconnect with backoff.
+        // 503 AUTH_UNAVAILABLE must not log out: it reconnects with the normal backoff.
         factory.last.serverRejectsUpgrade(503, """{"code":"AUTH_UNAVAILABLE"}""")
 
         assertEquals(1, events.size)
         assertTrue(events.single() is WebSocketEvent.Error)
+    }
+
+    // #46: 429 means the account already holds the server's five connections. It is not a
+    // session end (so not a Disconnected), but it needs the longer retry backoff.
+    @Test
+    fun `handshake 429 is reported as connection limited`() = runTest {
+        val events = collect(this)
+        client.connect()
+
+        factory.last.serverRejectsUpgrade(429, "Too many connections")
+
+        assertEquals(
+            listOf(WebSocketEvent.ConnectionLimited("Too many connections")),
+            events
+        )
+        assertFalse(client.isConnected())
     }
 
     @Test
@@ -105,7 +121,7 @@ class EchoWebSocketClientTest {
         assertFalse(client.isConnected())
         assertEquals(
             listOf(
-                WebSocketEvent.Connected,
+                WebSocketEvent.Opened,
                 WebSocketEvent.Message("""{"type":"response"}"""),
                 WebSocketEvent.Disconnected(1001, "going away")
             ),

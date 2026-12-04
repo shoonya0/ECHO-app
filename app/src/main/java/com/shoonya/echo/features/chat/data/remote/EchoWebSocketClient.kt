@@ -20,10 +20,14 @@ import okhttp3.WebSocketListener
 import timber.log.Timber
 
 sealed interface WebSocketEvent {
-    data object Connected : WebSocketEvent
+    /** The HTTP upgrade finished. The server is not ready until its welcome frame (#46). */
+    data object Opened : WebSocketEvent
     data class Message(val raw: String) : WebSocketEvent
     data class Disconnected(val code: Int, val reason: String) : WebSocketEvent
     data class Error(val message: String) : WebSocketEvent
+
+    /** Handshake 429: the account already holds the server's maximum connections (#46). */
+    data class ConnectionLimited(val message: String) : WebSocketEvent
     data object ReconnectFailed : WebSocketEvent
 }
 
@@ -108,8 +112,8 @@ class EchoWebSocketClient(
             synchronized(lock) {
                 if (ws !== webSocket) return
                 isOpen = true
-                Timber.tag("WS").i("connected")
-                _events.tryEmit(WebSocketEvent.Connected)
+                Timber.tag("WS").i("socket opened, waiting for the welcome frame")
+                _events.tryEmit(WebSocketEvent.Opened)
             }
         }
 
@@ -124,6 +128,13 @@ class EchoWebSocketClient(
         override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
             synchronized(lock) {
                 if (!release(ws)) return
+                if (response?.code == HTTP_TOO_MANY_CONNECTIONS) {
+                    // The account already holds the server's maximum sockets (#46): a normal
+                    // 5-try reconnect is too eager while an old one may still be closing.
+                    Timber.tag("WS").w("handshake 429: too many connections")
+                    _events.tryEmit(WebSocketEvent.ConnectionLimited("Too many connections"))
+                    return
+                }
                 val sessionEndCode = response?.let { HANDSHAKE_SESSION_END_CODES[it.code] }
                 if (response != null && sessionEndCode != null) {
                     // The upgrade was refused (401/403): the session is over, exactly as
@@ -178,6 +189,9 @@ class EchoWebSocketClient(
     private companion object {
         const val NORMAL_CLOSURE = 1000
         const val MAX_ERROR_BODY_BYTES = 4_096L
+
+        /** The account holds at most 5 connections per server (server #40). */
+        const val HTTP_TOO_MANY_CONNECTIONS = 429
 
         /** HTTP status of a refused upgrade → the close code that means the same (server #76). */
         val HANDSHAKE_SESSION_END_CODES = mapOf(401 to 4401, 403 to 4403)
