@@ -470,6 +470,22 @@ class WebSocketRepositoryImplTest {
         assertEquals(7, factory.sockets.size) // 1 + the 429 retry + 5 normal retries
     }
 
+    // The welcome can be buffered when the user logs out before the collector runs; it must
+    // not report a connection that was closed on purpose.
+    @Test
+    fun `a welcome frame queued before disconnect does not report connected`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverOpens()
+        factory.last.serverSends(welcome) // queued: the repository's collector has not run
+        repo.disconnect()
+
+        runCurrent()
+
+        assertEquals(WsConnectionStatus.DISCONNECTED, repo.status())
+        assertEquals(false, repo.isConnected())
+    }
+
     // #25: the reconnect manager reports giving up on its own flow.
     @Test
     fun `status becomes failed once the reconnect retries run out`() = runTest {
