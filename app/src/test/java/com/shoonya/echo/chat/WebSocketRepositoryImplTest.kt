@@ -81,6 +81,22 @@ class WebSocketRepositoryImplTest {
         assertEquals(true, repo.isConnected())
     }
 
+    // A second connect() while the first handshake is in flight must keep the socket (and
+    // its id) current, or its welcome would be rejected and the status stuck on CONNECTING.
+    @Test
+    fun `connect while the socket is connecting keeps it ready`() = runTest {
+        val repo = repository()
+        repo.connect() // socket 1, still connecting
+        repo.connect() // the client keeps socket 1; its id must stay current
+
+        factory.last.serverOpens()
+        serverSendsWelcome()
+        runCurrent()
+
+        assertEquals(1, factory.sockets.size)
+        assertEquals(WsConnectionStatus.CONNECTED, repo.status())
+    }
+
     @Test
     fun `connect while connected opens no second socket and stays connected`() = runTest {
         val repo = repository()
@@ -471,19 +487,18 @@ class WebSocketRepositoryImplTest {
     }
 
     // #46: a welcome queued for a socket that has since been replaced must not report the
-    // new one as ready before its own welcome arrives.
+    // new one as ready. Opened(1) is still queued too, so it must not re-arm socket 1 either.
     @Test
     fun `a welcome from a replaced socket does not report connected`() = runTest {
         val repo = repository()
         repo.connect()
-        factory.last.serverOpens()
-        runCurrent() // socket 1 is now the current one
+        factory.sockets[0].serverOpens() // Opened(1) queued, not processed
+        factory.sockets[0].serverSends(welcome) // welcome(1) queued behind it
 
-        factory.last.serverSends(welcome) // queued for socket 1, not processed yet
         repo.disconnect() // app-initiated, so no Disconnected event is queued
         repo.connect() // socket 2 opens before the queue is drained
-        runCurrent()
 
+        runCurrent()
         assertEquals(2, factory.sockets.size)
         assertEquals(WsConnectionStatus.CONNECTING, repo.status())
 
