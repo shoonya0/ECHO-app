@@ -21,8 +21,13 @@ import timber.log.Timber
 
 sealed interface WebSocketEvent {
     /** The HTTP upgrade finished. The server is not ready until its welcome frame (#46). */
-    data object Opened : WebSocketEvent
-    data class Message(val raw: String) : WebSocketEvent
+    data class Opened(val socketId: Long) : WebSocketEvent
+
+    /**
+     * A raw server frame. [socketId] names the socket it came from, so a frame read after
+     * the socket was replaced can't be mistaken for one from the current connection (#46).
+     */
+    data class Message(val raw: String, val socketId: Long) : WebSocketEvent
     data class Disconnected(val code: Int, val reason: String) : WebSocketEvent
     data class Error(val message: String) : WebSocketEvent
 
@@ -57,6 +62,7 @@ class EchoWebSocketClient(
     // disconnected. Callbacks from any other socket are stale and ignored (#1).
     private var webSocket: WebSocket? = null
     private var isOpen = false
+    private var lastSocketId = 0L
 
     private val _events = MutableSharedFlow<WebSocketEvent>(replay = 0, extraBufferCapacity = 64)
     val events: SharedFlow<WebSocketEvent> = _events.asSharedFlow()
@@ -85,7 +91,7 @@ class EchoWebSocketClient(
                 .build()
 
             // Assigned under the lock, so a callback that races this call waits for it.
-            webSocket = webSocketFactory.newWebSocket(request, Listener())
+            webSocket = webSocketFactory.newWebSocket(request, Listener(++lastSocketId))
         }
     }
 
@@ -107,13 +113,13 @@ class EchoWebSocketClient(
 
     fun isConnected(): Boolean = synchronized(lock) { isOpen }
 
-    private inner class Listener : WebSocketListener() {
+    private inner class Listener(private val socketId: Long) : WebSocketListener() {
         override fun onOpen(ws: WebSocket, response: Response) {
             synchronized(lock) {
                 if (ws !== webSocket) return
                 isOpen = true
                 Timber.tag("WS").i("socket opened, waiting for the welcome frame")
-                _events.tryEmit(WebSocketEvent.Opened)
+                _events.tryEmit(WebSocketEvent.Opened(socketId))
             }
         }
 
@@ -121,7 +127,7 @@ class EchoWebSocketClient(
             synchronized(lock) {
                 if (ws !== webSocket) return
                 Timber.tag("WS").d("received: %s", text.take(200))
-                _events.tryEmit(WebSocketEvent.Message(text))
+                _events.tryEmit(WebSocketEvent.Message(text, socketId))
             }
         }
 

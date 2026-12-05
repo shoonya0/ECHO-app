@@ -470,6 +470,62 @@ class WebSocketRepositoryImplTest {
         assertEquals(7, factory.sockets.size) // 1 + the 429 retry + 5 normal retries
     }
 
+    // #46: a welcome queued for a socket that has since been replaced must not report the
+    // new one as ready before its own welcome arrives.
+    @Test
+    fun `a welcome from a replaced socket does not report connected`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverOpens()
+        runCurrent() // socket 1 is now the current one
+
+        factory.last.serverSends(welcome) // queued for socket 1, not processed yet
+        repo.disconnect() // app-initiated, so no Disconnected event is queued
+        repo.connect() // socket 2 opens before the queue is drained
+        runCurrent()
+
+        assertEquals(2, factory.sockets.size)
+        assertEquals(WsConnectionStatus.CONNECTING, repo.status())
+
+        factory.last.serverOpens()
+        serverSendsWelcome()
+        runCurrent()
+        assertEquals(WsConnectionStatus.CONNECTED, repo.status())
+    }
+
+    // #46: connect() during a backoff must not race it — that would burn a retry each time
+    // a chat screen opens and could reach FAILED long before the five slow attempts did.
+    @Test
+    fun `connect during a connection-limit backoff opens no socket`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.serverRejectsUpgrade(429, "Too many connections")
+        runCurrent()
+
+        repo.connect() // e.g. opening a chat screen while the server asked us to wait
+        runCurrent()
+        assertEquals(1, factory.sockets.size)
+
+        advanceTimeBy(60_000)
+        runCurrent()
+        assertEquals(2, factory.sockets.size)
+    }
+
+    @Test
+    fun `connect during a scheduled reconnect waits for it`() = runTest {
+        val repo = repository()
+        repo.connect()
+        factory.last.fails()
+        runCurrent()
+
+        repo.connect()
+        runCurrent()
+        assertEquals(1, factory.sockets.size)
+
+        waitOutReconnectDelay()
+        assertEquals(2, factory.sockets.size)
+    }
+
     // The welcome can be buffered when the user logs out before the collector runs; it must
     // not report a connection that was closed on purpose.
     @Test
