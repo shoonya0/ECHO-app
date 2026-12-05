@@ -3,6 +3,25 @@
 Newest first. Started 2026-11-21: increments closed before that date are recorded only in
 `_docs/current-state.md` and in the PR list.
 
+## 2026-12-06 - one collector for chat-list events (#49)
+
+- **Problem:** `ChatListScreen` and `HomeScreen` both collected `ChatListViewModel.events`.
+  A `NavigateToChat` (emitted after `createDirectChat`) was therefore handled twice: the
+  screen called `onChatClicked` and `HomeScreen` called `rootNavController.navigate`, so one
+  event opened the chat twice. Dormant in practice because no chat-list tap produced a
+  `new:` id yet.
+- **Change:** removed the screen's collector; `HomeScreen` owns navigation and the snackbar
+  host, so it is the single collector. Taps on a chat item still go through `onChatClicked`.
+- **Tests:** a new Compose test, `ChatListEventOwnershipTest`, renders the screen next to a
+  second collector standing in for `HomeScreen` and asserts the host handles the event and
+  the screen does not. Verified to fail before the change (`expected:<0> but was:<1>`).
+  278 unit tests, 0 failures.
+- **Evidence:** `node scripts/verify.mjs --full` passed (8 steps: docs-check, architecture,
+  ktlint on changed files, compile + unit tests, Android lint, UI-test compile, debug APK,
+  and 19 device UI tests on the Pixel_5 AVD, 0 failed). The new test failed first on the
+  unfixed code and passed after the fix.
+- **Commit:** `f78623a` (PR #62)
+
 ## 2026-12-04 - send leave_chat when the chat screen closes (#51)
 
 - **Problem:** `ChatDetailViewModel.onCleared()` launched `leaveChatUseCase` in
