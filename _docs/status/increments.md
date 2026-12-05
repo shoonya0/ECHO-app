@@ -26,7 +26,8 @@ Newest first. Started 2026-11-21: increments closed before that date are recorde
   live session has a reconnect scheduled, so opening a chat screen no longer races a
   429/1008 backoff or burns a retry for it; a connect that starts a new session first drops
   the old session's retry. `connect()`, `disconnect()` and a server-ended session share a
-  mutex, so a login waits for a logout instead of interleaving with it.
+  mutex, so a login waits for a logout instead of interleaving with it, and a retry is
+  scheduled under that lock so a stale event can't schedule one across a logout.
 - **Tests:** `EchoWebSocketClientTest` pins the `429` → `ConnectionLimited` mapping;
   `WebSocketRepositoryImplTest` pins "CONNECTING until the welcome frame", the longer delay
   for close `1008` and handshake `429` (no new socket at 5 s, one at 60 s), that a welcome
@@ -41,7 +42,7 @@ Newest first. Started 2026-11-21: increments closed before that date are recorde
   on changed files, compile + unit tests). Not run on a device or against the local backend:
   the 429/1008 cases need six sockets or two devices on one account, and the welcome frame
   is already covered by the suite. Device retest still pending.
-- **Commit:** `9cef6ac`, `361e993`, `2b69d4b`, `8b50f5f`, `2761786`
+- **Commit:** `9cef6ac`, `361e993`, `2b69d4b`, `8b50f5f`, `2761786`, `0516806`
 
 ## 2026-11-25 - clear account data on every session end (#45)
 
