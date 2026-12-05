@@ -34,7 +34,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,14 +80,9 @@ fun ChatListScreen(
         onPauseOrDispose { /* no-op */ }
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.events.collect { event ->
-            when (event) {
-                is ChatListEvent.NavigateToChat -> onChatClicked(event.chatId)
-                is ChatListEvent.ShowSnackbar -> { /* handled by parent scaffold */ }
-            }
-        }
-    }
+    // The parent (HomeScreen) is the only collector of ChatListViewModel.events: it owns
+    // navigation and the snackbar. Collecting here too turned one NavigateToChat into two
+    // navigations (#49). Taps on a chat item still go through onChatClicked below.
 
     ChatListContent(
         chats = state.chats,
