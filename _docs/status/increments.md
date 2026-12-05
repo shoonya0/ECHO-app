@@ -3,6 +3,47 @@
 Newest first. Started 2026-11-21: increments closed before that date are recorded only in
 `_docs/current-state.md` and in the PR list.
 
+## 2026-11-29 - WebSocket: slow backoff on 429/1008, ready on the welcome frame (#46, #47)
+
+- **Problem:** the server refuses a handshake with `429` when the account already holds its
+  five connections, and closes a competing socket with `1008`; the app retried both on the
+  normal 1 s exponential ramp, racing the old socket the server may still be counting.
+  Separately, `onOpen` reported `CONNECTED` before the server's welcome frame, and
+  `ReconnectManager.reset()` took no lock while every neighbouring method did (#47).
+- **Change:** `EchoWebSocketClient`'s upgrade event is now `Opened` (not "connected"), and a
+  handshake `429` is reported as `ConnectionLimited` instead of a generic `Error`.
+  `WebSocketRepositoryImpl` sets `CONNECTED` and resets the retry counter on the welcome
+  frame (`isWelcomeFrame`, recognised since #38) instead of on the upgrade. Close `1008` and
+  handshake `429` reconnect after a fixed 30 s
+  (`ReconnectManager.CONNECTION_LIMIT_DELAY_MS`) instead of the 1 s ramp, still counted
+  against the five-attempt budget; other failures are unchanged. `reset()` is now
+  `@Synchronized` (#47). Because a frame can sit in a buffer while its socket is replaced,
+  client frames now carry the id of the socket that produced them; the client's `connect()`
+  returns the id it owns (a pending socket included), the repository pins that id while
+  calling it, and a welcome counts only for the current socket under the lock that
+  `connect()`/`disconnect()` use. An `Opened` event may only move the id forward (ids are
+  monotonic), so a queued old one cannot re-arm its socket. `connect()` is ignored while a
+  live session has a reconnect scheduled, so opening a chat screen no longer races a
+  429/1008 backoff or burns a retry for it; a connect that starts a new session first drops
+  the old session's retry. `connect()`, `disconnect()` and a server-ended session share a
+  mutex, so a login waits for a logout instead of interleaving with it, and a retry is
+  scheduled under that lock so a stale event can't schedule one across a logout.
+- **Tests:** `EchoWebSocketClientTest` pins the `429` → `ConnectionLimited` mapping;
+  `WebSocketRepositoryImplTest` pins "CONNECTING until the welcome frame", the longer delay
+  for close `1008` and handshake `429` (no new socket at 5 s, one at 60 s), that a welcome
+  resets the retry budget, that a welcome buffered before logout or from a replaced socket
+  (even with its `Opened` still queued) stays unready, that a second `connect()` while the
+  socket is still connecting keeps it ready, and that `connect()` during a scheduled retry
+  opens no socket; `EchoWebSocketClientTest` pins the id `connect()` returns. Verified to
+  fail with the 30 s delay set to 0, with the socket-id check removed, with the monotonic
+  `Opened` gate removed, and with the pending-retry guard removed. 272 unit tests,
+  0 failures (40 classes; was 261).
+- **Evidence:** `node scripts/verify.mjs` passed (4 steps: docs-check, architecture, ktlint
+  on changed files, compile + unit tests). Not run on a device or against the local backend:
+  the 429/1008 cases need six sockets or two devices on one account, and the welcome frame
+  is already covered by the suite. Device retest still pending.
+- **Commit:** `9cef6ac`, `361e993`, `2b69d4b`, `8b50f5f`, `2761786`, `0516806`
+
 ## 2026-11-25 - clear account data on every session end (#45)
 
 - **Problem:** `SessionManager.expire()` cleared the bound `PerAccountCache`s only for

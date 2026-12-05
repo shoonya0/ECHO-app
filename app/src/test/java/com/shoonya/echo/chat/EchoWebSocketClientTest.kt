@@ -85,11 +85,27 @@ class EchoWebSocketClientTest {
         val events = collect(this)
         client.connect()
 
-        // 503 AUTH_UNAVAILABLE and 429 must not log out: they reconnect with backoff.
+        // 503 AUTH_UNAVAILABLE must not log out: it reconnects with the normal backoff.
         factory.last.serverRejectsUpgrade(503, """{"code":"AUTH_UNAVAILABLE"}""")
 
         assertEquals(1, events.size)
         assertTrue(events.single() is WebSocketEvent.Error)
+    }
+
+    // #46: 429 means the account already holds the server's five connections. It is not a
+    // session end (so not a Disconnected), but it needs the longer retry backoff.
+    @Test
+    fun `handshake 429 is reported as connection limited`() = runTest {
+        val events = collect(this)
+        client.connect()
+
+        factory.last.serverRejectsUpgrade(429, "Too many connections")
+
+        assertEquals(
+            listOf(WebSocketEvent.ConnectionLimited("Too many connections")),
+            events
+        )
+        assertFalse(client.isConnected())
     }
 
     @Test
@@ -105,8 +121,8 @@ class EchoWebSocketClientTest {
         assertFalse(client.isConnected())
         assertEquals(
             listOf(
-                WebSocketEvent.Connected,
-                WebSocketEvent.Message("""{"type":"response"}"""),
+                WebSocketEvent.Opened(1),
+                WebSocketEvent.Message("""{"type":"response"}""", 1),
                 WebSocketEvent.Disconnected(1001, "going away")
             ),
             events
@@ -153,11 +169,29 @@ class EchoWebSocketClientTest {
 
     @Test
     fun `connect while connecting keeps the one pending socket`() {
-        client.connect()
-
-        client.connect()
+        val first = client.connect()
+        val again = client.connect()
 
         assertEquals(1, factory.sockets.size)
+        assertEquals(first, again)
+    }
+
+    // #46: the repository pins the id of the socket the client owns, so connect() has to
+    // report it — the pending one on a repeat call, a fresh one after a disconnect.
+    @Test
+    fun `connect returns the id of the socket it owns`() {
+        val first = client.connect()
+        assertEquals(1L, first)
+
+        client.disconnect()
+        assertEquals(2L, client.connect())
+    }
+
+    @Test
+    fun `connect without a token reports no socket`() {
+        token = null
+
+        assertEquals(null, client.connect())
     }
 
     @Test

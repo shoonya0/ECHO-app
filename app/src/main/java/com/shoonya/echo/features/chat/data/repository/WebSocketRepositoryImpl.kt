@@ -27,6 +27,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import timber.log.Timber
@@ -64,6 +66,19 @@ class WebSocketRepositoryImpl(
     @Volatile
     private var stopped = false
 
+    // Serialises stopped/currentSocketId with the status write, so a welcome frame that was
+    // queued before a logout or a reconnect cannot revive the connection (#46).
+    private val stateLock = Any()
+
+    // Serialises connect(), disconnect() and a server-ended session end. The state lock alone
+    // leaves a window where a login opens a socket that a concurrent disconnect then closes.
+    private val lifecycle = Mutex()
+
+    // The socket this repository considers current. connect() pins the id the client returns
+    // and a reconnect's Opened may only move it forward (ids are monotonic), so an Opened or
+    // welcome still queued for an earlier socket can never re-arm it. 0 until the first.
+    private var currentSocketId = NO_SOCKET_ID
+
     private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<ServerFrame>>()
 
     private val _events = MutableSharedFlow<DomainEvent>(replay = 0, extraBufferCapacity = 64)
@@ -84,19 +99,37 @@ class WebSocketRepositoryImpl(
         scope.launch {
             wsClient.events.collect { event ->
                 when (event) {
-                    is WebSocketEvent.Connected -> {
-                        _connectionStatus.value = WsConnectionStatus.CONNECTED
-                        reconnectManager.reset()
+                    is WebSocketEvent.Opened -> {
+                        // The upgrade is done, but the server isn't ready until its welcome
+                        // frame (#46), which handleRawMessage answers with CONNECTED. A
+                        // scheduled reconnect opens its socket here; an id at or below the
+                        // current one is a queued leftover from an earlier socket.
+                        synchronized(stateLock) {
+                            if (!stopped && event.socketId > currentSocketId) {
+                                currentSocketId = event.socketId
+                            }
+                        }
+                        Timber.tag(
+                            "WS"
+                        ).d("socket %d opened; waiting for the welcome frame", event.socketId)
                     }
 
-                    is WebSocketEvent.Message -> handleRawMessage(event.raw)
+                    is WebSocketEvent.Message -> handleRawMessage(event.raw, event.socketId)
 
                     is WebSocketEvent.Disconnected -> {
                         _connectionStatus.value = WsConnectionStatus.DISCONNECTED
-                        if (event.code in ReconnectManager.SESSION_ENDED_CODES) {
-                            endSession(event.code, event.reason)
-                        } else {
-                            scheduleReconnect()
+                        when {
+                            event.code in ReconnectManager.SESSION_ENDED_CODES ->
+                                endSession(event.code, event.reason)
+
+                            // 1008: another connection of this account won the slot; the
+                            // server may still count the old one (#46).
+                            event.code == CLOSE_POLICY_VIOLATION -> {
+                                Timber.tag("WS").w("close 1008: %s", event.reason)
+                                scheduleReconnect(longBackoff = true)
+                            }
+
+                            else -> scheduleReconnect()
                         }
                     }
 
@@ -104,6 +137,12 @@ class WebSocketRepositoryImpl(
                         Timber.tag("WS").e("WebSocket error: %s", event.message)
                         _connectionStatus.value = WsConnectionStatus.DISCONNECTED
                         scheduleReconnect()
+                    }
+
+                    is WebSocketEvent.ConnectionLimited -> {
+                        Timber.tag("WS").w("too many connections: %s", event.message)
+                        _connectionStatus.value = WsConnectionStatus.DISCONNECTED
+                        scheduleReconnect(longBackoff = true)
                     }
 
                     is WebSocketEvent.ReconnectFailed -> {
@@ -123,30 +162,54 @@ class WebSocketRepositoryImpl(
     }
 
     override suspend fun connect() {
-        // Several screens call connect(); the client keeps the one socket (#1), and an
-        // open one must not be shown as connecting again.
-        if (wsClient.isConnected()) return
-        stopped = false
-        _connectionStatus.value = WsConnectionStatus.CONNECTING
-        wsClient.connect()
+        lifecycle.withLock {
+            // Several screens call connect(); the client keeps the one socket (#1), and an
+            // open one must not be shown as connecting again.
+            if (wsClient.isConnected()) return@withLock
+            val newSession = synchronized(stateLock) { stopped }
+            // Within a live session a retry is already on its way: opening a socket now would
+            // race the backoff the server asked for (429/1008) and burn a retry every time a
+            // screen opens (#46). After a session ended, a retry left by it is obsolete.
+            if (!newSession && reconnectManager.hasPendingReconnect()) {
+                Timber.tag("WS").d("connect ignored: a reconnect is already scheduled")
+                return@withLock
+            }
+            if (newSession) reconnectManager.stop()
+            synchronized(stateLock) {
+                stopped = false
+                _connectionStatus.value = WsConnectionStatus.CONNECTING
+                // Pin the id of the socket this client owns before any of its frames can be
+                // handled, so a queued frame from an earlier socket is recognised as stale.
+                wsClient.connect()?.let { currentSocketId = maxOf(currentSocketId, it) }
+            }
+        }
     }
 
     override suspend fun disconnect() {
-        stopped = true
-        reconnectManager.stop()
-        wsClient.disconnect()
-        _connectionStatus.value = WsConnectionStatus.DISCONNECTED
-        failPendingRequests()
+        lifecycle.withLock {
+            // currentSocketId keeps its value: a welcome still queued for this socket must stay
+            // recognisable as stale rather than matching a reset id.
+            synchronized(stateLock) {
+                stopped = true
+                _connectionStatus.value = WsConnectionStatus.DISCONNECTED
+            }
+            reconnectManager.stop()
+            wsClient.disconnect()
+            failPendingRequests()
+        }
     }
 
     // The server closed with 4401/4403: reconnecting would only get 401/403 at the
     // upgrade, so log out instead (server #76, auth-and-connection.md).
-    private fun endSession(code: Int, reason: String) {
-        Timber.tag("WS").w("session ended by server: %d %s", code, reason)
-        stopped = true
-        reconnectManager.stop()
-        failPendingRequests()
-        sessionEnder.endSession(sessionEndReason(code, reason))
+    // Suspend: it shares the connect/disconnect lock, so a login can't interleave with it.
+    private suspend fun endSession(code: Int, reason: String) {
+        lifecycle.withLock {
+            Timber.tag("WS").w("session ended by server: %d %s", code, reason)
+            synchronized(stateLock) { stopped = true }
+            reconnectManager.stop()
+            failPendingRequests()
+            sessionEnder.endSession(sessionEndReason(code, reason))
+        }
     }
 
     // The close reason is the REST code (server #76), so Login can say why, and a deleted
@@ -162,12 +225,16 @@ class WebSocketRepositoryImpl(
         else -> SessionEndReason.EXPIRED
     }
 
-    private fun scheduleReconnect() {
-        if (stopped) {
-            Timber.tag("WS").d("no reconnect: stopped by disconnect or session end")
-            return
+    // Shares the lifecycle lock: a stale event read at the same moment as a logout either
+    // schedules before it (and its stop() cancels the retry) or sees stopped and gives up.
+    private suspend fun scheduleReconnect(longBackoff: Boolean = false) {
+        lifecycle.withLock {
+            if (stopped) {
+                Timber.tag("WS").d("no reconnect: stopped by disconnect or session end")
+                return@withLock
+            }
+            reconnectManager.onDisconnected(scope, longBackoff)
         }
-        reconnectManager.onDisconnected(scope)
     }
 
     private fun failPendingRequests() {
@@ -213,12 +280,21 @@ class WebSocketRepositoryImpl(
         return wsClient.send(text)
     }
 
-    private fun handleRawMessage(raw: String) {
+    private fun handleRawMessage(raw: String, socketId: Long) {
         try {
             val element = json.parseToJsonElement(raw)
             if (element.isWelcomeFrame()) {
-                // Nothing reads the welcome's clientId/instanceId yet (#30).
-                Timber.tag("WS").d("welcome frame received")
+                // The welcome is always the server's first frame (#168): only now is the
+                // connection ready, and only now does a reconnect count as a success (#46).
+                // It counts only from the current socket, still not stopped: a frame can sit
+                // in the client's buffer while the socket is replaced or the session ends.
+                // Nothing reads its clientId/instanceId yet (#30).
+                synchronized(stateLock) {
+                    if (stopped || socketId != currentSocketId) return
+                    _connectionStatus.value = WsConnectionStatus.CONNECTED
+                }
+                Timber.tag("WS").d("welcome frame received; connection ready")
+                reconnectManager.reset()
                 return
             }
             val frame = json.decodeFromJsonElement(ServerFrame.serializer(), element)
@@ -246,6 +322,8 @@ class WebSocketRepositoryImpl(
     }
 
     private companion object {
+        const val NO_SOCKET_ID = 0L
+        const val CLOSE_POLICY_VIOLATION = 1008
         const val CLOSE_UNAUTHORIZED = 4401
         const val CLOSE_FORBIDDEN = 4403
     }
