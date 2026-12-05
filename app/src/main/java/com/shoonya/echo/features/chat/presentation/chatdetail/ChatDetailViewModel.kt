@@ -621,7 +621,9 @@ class ChatDetailViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
-        viewModelScope.launch {
+        // #51: run it here, not in viewModelScope (already cancelled by now). An unresolved
+        // `new:<userId>` never became a chat, so there is nothing to leave.
+        if (resolvedChatId.isNotBlank() && !resolvedChatId.startsWith("new:")) {
             leaveChatUseCase(resolvedChatId)
         }
     }

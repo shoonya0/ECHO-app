@@ -1,6 +1,7 @@
 package com.shoonya.echo.chat
 
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelStore
 import com.shoonya.echo.fakes.FakeChatRepository
 import com.shoonya.echo.fakes.FakeUserIdProvider
 import com.shoonya.echo.fakes.FakeWebSocketRepository
@@ -1091,6 +1092,42 @@ class ChatDetailViewModelTest {
         wait(301)
 
         assertEquals(listOf(listOf("msg_1")), markReadIds())
+    }
+
+    @Test
+    fun `closing the chat sends leave_chat`() = runTest {
+        // #51: onCleared launched leave_chat in viewModelScope, which is already cancelled.
+        fakeChatRepo.setGetChatMessagesSuccess(emptyList())
+        fakeChatRepo.setGetChatSuccess(TestData.directChat)
+        createViewModel()
+        advanceUntilIdle()
+
+        ViewModelStore().apply { put("chat", viewModel) }.clear()
+
+        assertEquals(
+            listOf(TestData.CHAT_ID_DIRECT),
+            fakeWsRepo.sentCommands.filterIsInstance<WebSocketCommand.LeaveChat>()
+                .map { it.chatId }
+        )
+    }
+
+    @Test
+    fun `closing a chat that was never created sends no leave_chat`() = runTest {
+        // #51: `new:<userId>` never becomes a chat id when creation fails, so there is
+        // nothing to leave and the server must not receive a made-up id.
+        fakeChatRepo.setCreateDirectChatSuccess(TestData.directChat)
+        createViewModel(chatId = "new:${TestData.ALICE_ID}")
+        // createViewModel presets a success; the init coroutine has not run yet on the
+        // test dispatcher, so overwrite it before advancing.
+        fakeChatRepo.setCreateDirectChatError("offline")
+        advanceUntilIdle()
+
+        ViewModelStore().apply { put("chat", viewModel) }.clear()
+
+        assertEquals(
+            emptyList<WebSocketCommand.LeaveChat>(),
+            fakeWsRepo.sentCommands.filterIsInstance<WebSocketCommand.LeaveChat>()
+        )
     }
 
     /** [openChat] with msg_1 unread, collecting the ViewModel's one-off events into [into]. */
