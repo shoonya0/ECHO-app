@@ -3,6 +3,27 @@
 Newest first. Started 2026-11-21: increments closed before that date are recorded only in
 `_docs/current-state.md` and in the PR list.
 
+## 2026-12-02 - clear a stale typing indicator after 5 s (#50)
+
+- **Problem:** the chat detail cleared another user's "Typing…" only on a `typing` event with
+  `isTyping=false`. If that event was lost (the other app was killed, the socket dropped), the
+  indicator stayed up until the chat was reopened. The server doc says to show typing only
+  from `typing` events and clear it after a few seconds without a new one.
+- **Change:** `ChatDetailViewModel` starts a per-user timer when a `typing true` arrives and
+  removes that user after `TYPING_TIMEOUT_MS` (5 s) without a refreshed event. The sender
+  refreshes every 3 s (#39), so a live typer stays shown; each `true` restarts that user's
+  timer only, and `typing false` still clears at once and cancels the timer.
+- **Tests:** four `ChatDetailViewModelTest` cases pin the timeout, the refresh keeping the
+  indicator past the first event's deadline, the immediate clear on `false`, and independent
+  timers for two users. The existing `ws TypingUpdate updates typingUserIds` now uses
+  `runCurrent()` instead of `advanceUntilIdle()`, since advancing virtual time past the
+  timeout would legitimately clear the state. Verified the three timeout tests fail before the
+  change. 276 unit tests, 0 failures (40 classes; was 272).
+- **Evidence:** `node scripts/verify.mjs` passed (4 steps: docs-check, architecture, ktlint on
+  changed files, compile + unit tests). Not run on a device: the lost-`false` case needs a
+  peer app to be killed mid-typing, which the unit test covers directly.
+- **Commit:** `4e7ab3c`
+
 ## 2026-11-29 - WebSocket: slow backoff on 429/1008, ready on the welcome frame (#46, #47)
 
 - **Problem:** the server refuses a handshake with `429` when the account already holds its

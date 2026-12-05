@@ -15,9 +15,10 @@ and with a link to exactly one feature state.md. Updated by /close-increment and
 - **Merged 2026-11-23:** [#54](https://github.com/shoonya0/ECHO-app/pull/54) commits the local-testing kit's two-emulator screenshots as device evidence (both instances signed in against the local backend, same contact list; linked from the increment log); [#55](https://github.com/shoonya0/ECHO-app/pull/55) ignores Android Studio's local `.idea/.name` and `.idea/codeStyles/`. Both passed `verify.mjs`.
 - **Merged 2026-11-24 (merge commit `0b87db3`):** PR [#57](https://github.com/shoonya0/ECHO-app/pull/57), branch `fix/44-shared-contacts-viewmodel`: [#44](https://github.com/shoonya0/ECHO-app/issues/44) - the profile and requests screens now share Home's `ContactsViewModel`, so opening them reloads no contact lists and a resume refreshes only the three lists that can change server-side (contacts and the two request lists). 261 unit tests, 0 failures; `verify.mjs --full` passed. Not run on a device.
 - **Merged 2026-11-26 (merge commit `0ff990d`):** PR [#58](https://github.com/shoonya0/ECHO-app/pull/58), branch `fix/45-clear-account-data-on-session-end`: [#45](https://github.com/shoonya0/ECHO-app/issues/45) - `SessionManager.expire()` now clears every `PerAccountCache` on every session end (not only `ACCOUNT_NOT_FOUND`), so the next login in the same process can't see the previous account's chats. 261 unit tests, 0 failures; `verify.mjs` passed; not run on a device.
-- **PR [#59](https://github.com/shoonya0/ECHO-app/pull/59) open (2026-11-29, branch `fix/46-ws-backoff-welcome`, pending review):** [#46](https://github.com/shoonya0/ECHO-app/issues/46) - a handshake `429` and close `1008` now reconnect after a fixed 30 s instead of the 1 s ramp, and `CONNECTED` now waits for the server's welcome frame instead of the upgrade (only from the socket the client owns) and `connect()` waits for a live session's scheduled retry instead of racing it; [#47](https://github.com/shoonya0/ECHO-app/issues/47) - `ReconnectManager.reset()` is synchronized like its neighbours. 272 unit tests, 0 failures; `verify.mjs` passed; not run on a device.
-- **Next step:** #3 item 2 `RATE_LIMITED` retry; [#50](https://github.com/shoonya0/ECHO-app/issues/50)-[#51](https://github.com/shoonya0/ECHO-app/issues/51), [#49](https://github.com/shoonya0/ECHO-app/issues/49) (low). Device retest with the backend still pending.
-- **Updated:** 2026-11-29, after #46/#47 (branch `fix/46-ws-backoff-welcome`, pending review)
+- **Merged 2026-11-29 (merge commit `1ba053c`):** PR [#59](https://github.com/shoonya0/ECHO-app/pull/59), branch `fix/46-ws-backoff-welcome`: [#46](https://github.com/shoonya0/ECHO-app/issues/46) - a handshake `429` and close `1008` now reconnect after a fixed 30 s instead of the 1 s ramp, and `CONNECTED` now waits for the server's welcome frame instead of the upgrade (only from the socket the client owns) and `connect()` waits for a live session's scheduled retry instead of racing it; [#47](https://github.com/shoonya0/ECHO-app/issues/47) - `ReconnectManager.reset()` is synchronized like its neighbours. 272 unit tests, 0 failures; `verify.mjs` passed; not run on a device.
+- **PR [#60](https://github.com/shoonya0/ECHO-app/pull/60) open (2026-12-02, branch `fix/50-typing-indicator-timeout`, pending review):** [#50](https://github.com/shoonya0/ECHO-app/issues/50) - the chat detail now clears another user's "Typing…" indicator after 5 s without a refreshed `typing` event (the sender refreshes every 3 s), so a lost `typing false` no longer leaves it up until the chat is reopened; each user has their own timer and `typing false` still clears at once. 276 unit tests, 0 failures; `verify.mjs` passed; not run on a device.
+- **Next step:** [#51](https://github.com/shoonya0/ECHO-app/issues/51) (`leave_chat` on close), [#49](https://github.com/shoonya0/ECHO-app/issues/49) (low). Device retest with the backend still pending.
+- **Updated:** 2026-12-02, after #50 (branch `fix/50-typing-indicator-timeout`)
 
 ## What a user can do today
 
@@ -92,13 +93,13 @@ candidate GitHub issue; filed ones link to it.
    (`ChatRepositoryImpl.kt:32-34`). Slow with many contacts; group chats never appear.
 4. **Server changes not handled yet** (close codes: [#1](https://github.com/shoonya0/ECHO-app/issues/1); the rest: [#3](https://github.com/shoonya0/ECHO-app/issues/3); VERIFIED by grep; list in the backend's
    [`08_SERVER_CHANGES`](https://github.com/shoonya0/ECHO/blob/main/Android/_docs/08_SERVER_CHANGES/README.md)):
-   - WebSocket close codes `4401`/`4403`: the app reconnects anyway
-     (`WebSocketRepositoryImpl.kt:56,61`) instead of logging out.
-   - `403 ACCOUNT_BANNED` / `ACCOUNT_INACTIVE`: not handled; only `401` ends the session
-     (`AuthInterceptor.kt:27`). (`503 AUTH_UNAVAILABLE` correctly keeps the session.)
-   - `RATE_LIMITED` errors: no retry or backoff; `set_typing` isn't debounced (ASSUMED).
-   - Contact lists come in pages: the app reads only the first page (`limit = 50`,
-     `ContactsApiService.kt:15-32`).
+   - WebSocket close codes `4401`/`4403`: **handled** - they end the session instead of
+     reconnecting (PR #23; checked on the emulator 2026-11-20).
+   - `403 ACCOUNT_BANNED` / `ACCOUNT_INACTIVE`: **handled** - Login shows "Your account is
+     not active" (PRs #20, #35; checked on the emulator 2026-11-20). Only `401` ends the
+     session. (`503 AUTH_UNAVAILABLE` correctly keeps the session.)
+   - `RATE_LIMITED` errors: **handled** - `set_typing` is throttled (one `true`, then at most one per 3 s; one `false` at the end) and `mark_read` is batched, one request in flight, retried after 2 s on `RATE_LIMITED` or a timeout (PRs #36, #39; #3 item 2).
+   - Contact lists come in pages: **handled** - every page is loaded (PR #43).
    - Message history: the server rejects `offset` with `400`, so history never loaded
      ([#7](https://github.com/shoonya0/ECHO-app/issues/7), fixed in PR #8).
    - Read state (backend #42): handled in PR #9 ("read by" from `readSeqs` and
