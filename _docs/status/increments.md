@@ -3,6 +3,25 @@
 Newest first. Started 2026-11-21: increments closed before that date are recorded only in
 `_docs/current-state.md` and in the PR list.
 
+## 2026-12-04 - send leave_chat when the chat screen closes (#51)
+
+- **Problem:** `ChatDetailViewModel.onCleared()` launched `leaveChatUseCase` in
+  `viewModelScope`, which the lifecycle has already cancelled by the time `onCleared` runs,
+  so the command never reached the socket and the server kept the user joined until the
+  socket closed.
+- **Change:** `LeaveChatUseCase.invoke` is no longer `suspend` (it only calls the
+  non-suspending `sendRaw`), so `onCleared` calls it directly and the send survives the
+  teardown; a blank or unresolved `new:<userId>` id is skipped instead of sending a made-up
+  one (the guard matters now that the command actually goes out).
+- **Tests:** two `ChatDetailViewModelTest` cases close the ViewModel through a real
+  `ViewModelStore.clear()`: one asserts the `LeaveChat` command is sent, one that a
+  `new:` chat whose creation failed sends nothing. The first was verified to fail before
+  the change. 278 unit tests, 0 failures (was 276).
+- **Evidence:** `node scripts/verify.mjs` passed (4 steps: docs-check, architecture, ktlint
+  on changed files, compile + unit tests). Not run on a device: confirming `leave_chat` in
+  the server log needs the local backend.
+- **Commit:** `ed0a867` (PR #61)
+
 ## 2026-12-02 - clear a stale typing indicator after 5 s (#50)
 
 - **Problem:** the chat detail cleared another user's "Typing…" only on a `typing` event with
