@@ -3,6 +3,25 @@
 Newest first. Started 2026-11-21: increments closed before that date are recorded only in
 `_docs/current-state.md` and in the PR list.
 
+## 2026-12-08 - recheck #29: duplicate REST calls gone (device + server log)
+
+- **Problem:** #29 (from the 2026-11-20 server log) had each contact endpoint 3x after login,
+  `GET /profile/` 2x, and chat open 2x `POST /chats/direct` + 3x `GET messages`. PRs #37 and
+  #48 fixed the causes; the counts were never re-read from a live log.
+- **Recheck:** debug build on `Pixel_5-userA` against the local Go backend (Mongo + Redis in
+  Docker). Raw requests: [29-2026-12-08-server-requests.txt](../evidence/29-2026-12-08-server-requests.txt);
+  screens: [login](../evidence/29-2026-12-08-login-contacts.png),
+  [chat list](../evidence/29-2026-12-08-chat-list.png).
+  After login: five contact endpoints once each. Settings: `GET /profile/` once; a Contacts
+  tab switch made no requests. Pull-to-refresh: five once each. Chats tab: one
+  `POST /chats/direct/<contact>` + one `GET messages` per contact. Opening a chat: one
+  `GET messages`. "Send Message" from a profile (`new:`): one `POST` + one `GET`.
+- **Result:** every count in #29 is 1; issue closed 2026-12-08. By design, not duplicates:
+  the chat list costs one `POST` + one `GET` per contact on each Chats-tab resume (known
+  issue 3, open decision 1).
+- **Tests:** `ContactsViewModelTest` 25, `SettingsViewModelTest` 9,
+  `ChatDetailViewModelTest` 43, `ChatListViewModelTest` 11 - 88 tests, 0 failures.
+
 ## 2026-12-06 - one collector for chat-list events (#49)
 
 - **Problem:** `ChatListScreen` and `HomeScreen` both collected `ChatListViewModel.events`.
